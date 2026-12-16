@@ -22,7 +22,8 @@ builds:
       - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
 
 archives:
-  - ids:
+  - id: k8s-auth-validator
+    ids:
       - k8s-auth-validator
     name_template: >-
       {{ .ProjectName }}_
