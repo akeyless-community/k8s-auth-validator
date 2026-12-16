@@ -95,3 +95,19 @@ The program outputs several details about the configuration and status of the Ku
 6. If the Token Reviewer JWT Access is valid, it prints a message indicating so. If not, it prints a message indicating that it is not valid.
 
 Any errors encountered during the execution of the program are also printed.
+
+## Releasing (maintainers)
+
+Releases are automated when a **version tag** is pushed to `main` (tags use the numeric form `1.2.7`, not `v1.2.7`):
+
+```sh
+git checkout main && git pull origin main
+git tag 1.2.7
+git push origin 1.2.7
+```
+
+That triggers `.github/workflows/build.yml`, which runs tests, builds binaries with GoReleaser, publishes a [GitHub Release](https://github.com/akeyless-community/k8s-auth-validator/releases), and updates the [homebrew-kav](https://github.com/akeyless-community/homebrew-kav) tap.
+
+Requirements in the `akeyless-community/k8s-auth-validator` repo settings:
+
+- `AKEYLESS_ACCESS_ID` — GitHub Actions secret used by `akeyless-community/akeyless-action@v3` to fetch `/GitHub/token` for the Homebrew tap push
