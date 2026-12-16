@@ -3,16 +3,12 @@ module github.com/akeyless-community/k8s-auth-validator
 go 1.26.0
 
 require (
-	github.com/gojek/heimdall v5.0.2+incompatible
 	github.com/logrusorgru/aurora/v4 v4.0.0
 	k8s.io/client-go v0.27.2
 )
 
 require (
-	github.com/gojektech/heimdall v5.0.2+incompatible // indirect
-	github.com/gojektech/valkyrie v0.0.0-20190210220504-8f62c1e7ba45 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/rogpeppe/go-internal v1.10.0 // indirect
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect

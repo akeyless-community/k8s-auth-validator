@@ -4,27 +4,36 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	akeyless "github.com/akeylesslabs/akeyless-go/v2"
-	"github.com/gojek/heimdall/httpclient"
 	flags "github.com/jessevdk/go-flags"
 	"github.com/logrusorgru/aurora/v4"
 	"github.com/vito/twentythousandtonnesofcrudeoil"
-	// "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
 // Declare a variable to hold the exit function. In real code, this will call os.Exit.
 var exitFunc = os.Exit
+
+var akeylessTokenPattern = regexp.MustCompile(`\bt-[A-Za-z0-9_.-]+`)
+
+const (
+	maxGatewayResponseBytes     = 10 << 20 // 10 MiB
+	maxTokenReviewResponseBytes = 1 << 20  // 1 MiB
+	redactedPlaceholder         = "[REDACTED]"
+)
 
 // mightExit would be part of your actual application code.
 func mightExit(shouldExit bool, errorCode int) {
@@ -121,7 +130,6 @@ var commit string
 var date string
 var timeout = 30000 * time.Millisecond
 var listAllRunningGatewayKubeConfigs = make([]GatewayKubeAuthConfigs, 0)
-var tokenReviewResponse TokenReviewResponse
 
 const GATEWAY_RUNNING_STATUS = "Running"
 const EXIT_CODE_SUCCESS = 0
@@ -129,8 +137,90 @@ const EXIT_CODE_ERROR = 1
 
 var options Options
 
-func main() {
+func redactTokens(input string) string {
+	return akeylessTokenPattern.ReplaceAllString(input, redactedPlaceholder)
+}
 
+// redactKubeAuthConfigs returns a copy safe for verbose logging with
+// private keys and reviewer JWTs replaced by [REDACTED].
+func redactKubeAuthConfigs(configs KubeAuthConfigs) KubeAuthConfigs {
+	redacted := KubeAuthConfigs{
+		K8SAuths: make([]KubeAuthConfig, len(configs.K8SAuths)),
+	}
+	for i, cfg := range configs.K8SAuths {
+		if cfg.AuthMethodPrvKeyPem != "" {
+			cfg.AuthMethodPrvKeyPem = redactedPlaceholder
+		}
+		if cfg.K8STokenReviewerJwt != "" {
+			cfg.K8STokenReviewerJwt = redactedPlaceholder
+		}
+		redacted.K8SAuths[i] = cfg
+	}
+	return redacted
+}
+
+// validateHTTPSURL ensures a base URL uses https:// and has no embedded
+// credentials, query parameters, or fragment.
+func validateHTTPSURL(rawURL, label string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s is empty", label)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%s is not a valid URL: %w", label, err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return "", fmt.Errorf("%s must use the https:// scheme", label)
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("%s must include a valid host", label)
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("%s must not contain embedded credentials", label)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("%s must not contain query parameters or fragments", label)
+	}
+	return strings.TrimRight(trimmed, "/"), nil
+}
+
+// buildK8sTLSConfig builds a TLS config verifying the Kubernetes API server
+// certificate against the configured CA cert (or system roots when empty).
+func buildK8sTLSConfig(caCert string) (*tls.Config, error) {
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+
+	trimmed := strings.TrimSpace(caCert)
+	if trimmed == "" {
+		return tlsConfig, nil
+	}
+
+	var pemBytes []byte
+	if strings.Contains(trimmed, "-----BEGIN") {
+		pemBytes = []byte(trimmed)
+	} else {
+		decoded, err := base64.StdEncoding.DecodeString(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("failed to base64-decode k8s_ca_cert: %w", err)
+		}
+		pemBytes = decoded
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("failed to parse PEM certificate(s) from k8s_ca_cert")
+	}
+	tlsConfig.RootCAs = pool
+	return tlsConfig, nil
+}
+
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func main() {
 	parser := flags.NewParser(&options, flags.HelpFlag|flags.PassDoubleDash)
 	parser.NamespaceDelimiter = "-"
 
@@ -146,11 +236,18 @@ func main() {
 		mightExit(true, EXIT_CODE_SUCCESS)
 	}
 
-	// error if token in not set
+	// error if token is not set
 	if len(options.Token) == 0 {
 		printErrorMessages("", "Akeyless token is not set. Please set the token using the -t or --token flag or set the AKEYLESS_TOKEN environment variable")
 		mightExit(true, EXIT_CODE_ERROR)
 	}
+
+	validatedApiGatewayUrl, err := validateHTTPSURL(options.ApiGatewayUrl, "Akeyless API Gateway URL")
+	if err != nil {
+		printErrorMessages(err.Error(), "Invalid Akeyless API Gateway URL:")
+		mightExit(true, EXIT_CODE_ERROR)
+	}
+	options.ApiGatewayUrl = validatedApiGatewayUrl
 
 	// Get kubeconfig path
 	kubeconfig, err := getKubeconfigPath()
@@ -167,21 +264,17 @@ func main() {
 		mightExit(true, EXIT_CODE_ERROR)
 	}
 
-	// use the current context in kubeconfig
-	// config2, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
-	// if err != nil {
-	// 	panic(err.Error())
-	// }
-
-	// create the clientset
-	// clientset, err := kubernetes.NewForConfig(config2)
-	// if err != nil {
-	// 	panic(err.Error())
-	// }
-
 	currentContext := config.CurrentContext
 	contextDetails := config.Contexts[currentContext]
+	if contextDetails == nil {
+		printErrorMessages(currentContext, "Current kubeconfig context not found:")
+		mightExit(true, EXIT_CODE_ERROR)
+	}
 	clusterDetails := config.Clusters[contextDetails.Cluster]
+	if clusterDetails == nil {
+		printErrorMessages(contextDetails.Cluster, "Cluster referenced by current kubeconfig context not found:")
+		mightExit(true, EXIT_CODE_ERROR)
+	}
 
 	fmt.Println("Current context:", aurora.BrightGreen(currentContext))
 	fmt.Println("Cluster:", aurora.BrightGreen(contextDetails.Cluster))
@@ -201,11 +294,6 @@ func main() {
 		fmt.Println("Verbose Flag Set:", aurora.BrightCyan(options.Verbose))
 	}
 
-	if options.ApiGatewayUrl == "" {
-		printErrorMessages("", "Akeyless API Gateway URL is not set")
-		mightExit(true, EXIT_CODE_ERROR)
-	}
-
 	base64EncodedCertificateAuthorityData := base64.StdEncoding.EncodeToString(clusterDetails.CertificateAuthorityData)
 	if options.Verbose {
 		fmt.Println("Certificate authority data:", base64EncodedCertificateAuthorityData)
@@ -222,45 +310,40 @@ func main() {
 	}).V2Api
 
 	gatewayListResponse := retrieveListOfGatewaysUsingToken(client, options.Token)
+	clusters := gatewayListResponse.GetClusters()
 
-	for _, gateway := range *gatewayListResponse.Clusters {
-
+	for _, gateway := range clusters {
 		// filter gateways by status so that only the status of "Running" are processed
-		var gatewayStatus = string(*gateway.Status)
-
-		if gatewayStatus != "Running" {
+		gatewayStatus := gateway.GetStatus()
+		if gatewayStatus != GATEWAY_RUNNING_STATUS {
 			continue
-		} else {
-			// We are in a running gateway cluster so let's gather all the k8s auth configs we can get
-			var displayName = string(*gateway.DisplayName)
-			var clusterName = string(*gateway.ClusterName)
-			var usableClusterName string
-			if len(displayName) > 0 {
-				usableClusterName = displayName
-			} else {
-				usableClusterName = clusterName
-			}
+		}
 
+		// We are in a running gateway cluster so let's gather all the k8s auth configs we can get
+		displayName := gateway.GetDisplayName()
+		clusterName := gateway.GetClusterName()
+		usableClusterName := clusterName
+		if len(displayName) > 0 {
+			usableClusterName = displayName
+		}
+
+		if options.Verbose {
+			fmt.Println("GW Cluster Usable Name:", usableClusterName)
+		}
+
+		// Check if the gateway cluster Url is set because we can only search for the cluster if it is set
+		if gateway.ClusterUrl == nil {
 			if options.Verbose {
-				fmt.Println("GW Cluster Usable Name:", usableClusterName)
+				fmt.Println("Gateway cluster URL is not set")
 			}
-
-			// Check if the gateway cluster Url is set because we can only search for the cluster if it is set
-			if gateway.ClusterUrl == nil {
-				if options.Verbose {
-					fmt.Println("Gateway cluster URL is not set")
-				}
-				continue
-			} else {
-				var clusterUrl = string(*gateway.ClusterUrl)
-				if options.Verbose {
-					fmt.Println("Gateway cluster URL:", clusterUrl)
-				}
-			}
+			continue
+		}
+		if options.Verbose {
+			fmt.Println("Gateway cluster URL:", gateway.GetClusterUrl())
 		}
 	}
 
-	lookupAllK8sAuthConfigsFromRunningGateways(*gatewayListResponse.Clusters)
+	lookupAllK8sAuthConfigsFromRunningGateways(clusters)
 
 	foundAnyMatch := false
 
@@ -270,8 +353,8 @@ func main() {
 			if kubeAuthConfig.K8SHost == clusterDetails.Server {
 				foundAnyMatch = true
 				fmt.Println()
-				gatewayClusterName := string(*gatewayKubeAuthConfig.GwClusterIdentity.ClusterName)
-				gatewayClusterDisplayName := string(*gatewayKubeAuthConfig.GwClusterIdentity.DisplayName)
+				gatewayClusterName := gatewayKubeAuthConfig.GwClusterIdentity.GetClusterName()
+				gatewayClusterDisplayName := gatewayKubeAuthConfig.GwClusterIdentity.GetDisplayName()
 				fmt.Println("Found matching K8S Auth Config for Gateway Cluster:", aurora.BrightGreen(gatewayClusterName))
 				if len(gatewayClusterDisplayName) > 0 {
 					fmt.Println("Gateway Cluster Display Name:", aurora.BrightGreen(gatewayClusterDisplayName))
@@ -281,20 +364,25 @@ func main() {
 				fmt.Println("K8S Auth Config Access ID:", aurora.BrightGreen(kubeAuthConfig.AuthMethodAccessID))
 
 				if kubeAuthConfig.K8SCaCert != base64EncodedCertificateAuthorityData {
-					fmt.Println("K8S Auth Config CA Cert does NOT match Kubernetes Auth Config Name:", aurora.BrightRed(kubeAuthConfig.K8SCaCert))
+					fmt.Println("K8S Auth Config CA Cert does NOT match kubeconfig CA cert for auth config:", aurora.BrightRed(kubeAuthConfig.Name))
 				} else {
 					fmt.Println("K8S Auth Config CA Cert matches the Kubernetes Auth Config Name:", aurora.BrightGreen("CA Cert matches"))
 				}
 
 				// Validate Token Reviewer JWT Access
-				tokenReviewResponse, err := lookupTokenReviewerStatus(kubeAuthConfig.K8SHost+"/apis/authentication.k8s.io/v1/tokenreviews", kubeAuthConfig)
-				if err != nil {
-					fmt.Println(err)
+				validatedHost, hostErr := validateHTTPSURL(kubeAuthConfig.K8SHost, "k8s_host")
+				if hostErr != nil {
+					fmt.Println("Skipping TokenReview check:", aurora.BrightRed(hostErr.Error()))
+					continue
 				}
-				if tokenReviewResponse.Status.Authenticated {
-					fmt.Println("Token Reviewer JWT Access is valid for user:", aurora.BrightGreen(tokenReviewResponse.Status.User.Username))
+				reviewResp, err := lookupTokenReviewerStatus(validatedHost+"/apis/authentication.k8s.io/v1/tokenreviews", kubeAuthConfig)
+				if err != nil {
+					fmt.Println("TokenReview request error:", aurora.BrightRed(redactTokens(err.Error())))
+				}
+				if err == nil && reviewResp.Status.Authenticated {
+					fmt.Println("Token Reviewer JWT Access is valid for user:", aurora.BrightGreen(reviewResp.Status.User.Username))
 				} else {
-					fmt.Println("Token Reviewer JWT Access is NOT valid for user:", aurora.BrightRed(kubeAuthConfig.K8STokenReviewerJwt))
+					fmt.Println("Token Reviewer JWT Access is NOT valid for auth config:", aurora.BrightRed(kubeAuthConfig.Name))
 				}
 			}
 		}
@@ -307,14 +395,20 @@ func main() {
 }
 
 func retrieveListOfGatewaysUsingToken(client *akeyless.V2ApiService, token string) akeyless.GatewaysListResponse {
+	if len(token) == 0 {
+		printErrorMessages("", "Akeyless token is not set. Please set the token using the -t or --token flag or set the AKEYLESS_TOKEN environment variable")
+		mightExit(true, EXIT_CODE_ERROR)
+		return akeyless.GatewaysListResponse{}
+	}
 
 	listGatewaysBody := akeyless.ListGateways{
-		Token: &options.Token,
+		Token: &token,
 	}
 	gatewayListResponse, _, err := client.ListGateways(context.Background()).Body(listGatewaysBody).Execute()
 	if err != nil {
-		printErrorMessages(err.Error(), "Unable to to retrieve list of gateways with provided token:")
+		printErrorMessages(redactTokens(err.Error()), "Unable to retrieve list of gateways with provided token:")
 		mightExit(true, EXIT_CODE_ERROR)
+		return akeyless.GatewaysListResponse{}
 	}
 	return gatewayListResponse
 }
@@ -346,61 +440,83 @@ func handleError(helpParser *flags.Parser, err error) {
 }
 
 func lookupK8sAuthConfigs(cluster akeyless.GwClusterIdentity) KubeAuthConfigs {
-
 	_, isClusterUrlSet := cluster.GetClusterUrlOk()
 	var k8sAuthConfigs KubeAuthConfigs
 
-	if isClusterUrlSet {
-
-		url := cluster.GetClusterUrl() + "/config/k8s-auths"
-
-		// If verbose logging is enabled then print the url
-		if options.Verbose {
-			fmt.Println("Cluster URL with k8s auth path:", url)
-		}
-
-		httpRequestClient := httpclient.NewClient(httpclient.WithHTTPTimeout(timeout))
-
-		// Create an http.Request instance
-		req, _ := http.NewRequest(http.MethodGet, url, nil)
-
-		bearerToken := "Bearer " + options.Token
-		req.Header.Add("Authorization", bearerToken)
-		// Call the `Do` method, which has a similar interface to the `http.Do` method
-		res, err := httpRequestClient.Do(req)
-		if err != nil {
-			fmt.Println("Unable to get k8s auth configs:", cluster.GetClusterUrl(), err)
-			return generateEmptyK8sAuthConfigs()
-		}
-
-		body, err := ioutil.ReadAll(res.Body)
-
-		err2 := json.Unmarshal(body, &k8sAuthConfigs)
-		if err2 != nil {
-			fmt.Println(err)
-		}
-
-		// If verbose logging is enabled then print the k8s auth configs as json
-		if options.Verbose {
-			k8sAuthConfigsJson, _ := json.Marshal(k8sAuthConfigs)
-			fmt.Println("K8s auth configs:", string(k8sAuthConfigsJson))
-		}
-
-		return k8sAuthConfigs
-	} else {
+	if !isClusterUrlSet {
 		if options.Verbose {
 			fmt.Println("Cluster URL is not set for ", cluster.GetClusterName())
 		}
-
 		return generateEmptyK8sAuthConfigs()
 	}
+
+	baseURL, urlErr := validateHTTPSURL(cluster.GetClusterUrl(), "gateway cluster URL")
+	if urlErr != nil {
+		fmt.Println("Skipping gateway with invalid cluster URL:", urlErr)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	endpointURL := baseURL + "/config/k8s-auths"
+
+	// If verbose logging is enabled then print the url
+	if options.Verbose {
+		fmt.Println("Cluster URL with k8s auth path:", endpointURL)
+	}
+
+	httpClient := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+		CheckRedirect: noRedirect,
+	}
+
+	req, err := http.NewRequest(http.MethodGet, endpointURL, nil)
+	if err != nil {
+		fmt.Println("Unable to build request for k8s auth configs:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	req.Header.Set("Authorization", "Bearer "+options.Token)
+
+	res, err := httpClient.Do(req)
+	if err != nil {
+		fmt.Println("Unable to get k8s auth configs:", baseURL, redactTokens(err.Error()))
+		return generateEmptyK8sAuthConfigs()
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		fmt.Printf("Unable to get k8s auth configs from %s: HTTP %d\n", baseURL, res.StatusCode)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxGatewayResponseBytes))
+	if err != nil {
+		fmt.Println("Unable to read k8s auth configs response:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	if err := json.Unmarshal(body, &k8sAuthConfigs); err != nil {
+		fmt.Println("Unable to parse k8s auth configs response:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	// If verbose logging is enabled then print redacted k8s auth configs as json
+	if options.Verbose {
+		k8sAuthConfigsJson, _ := json.Marshal(redactKubeAuthConfigs(k8sAuthConfigs))
+		fmt.Println("K8s auth configs:", string(k8sAuthConfigsJson))
+	}
+
+	return k8sAuthConfigs
 }
 
 func generateEmptyK8sAuthConfigs() KubeAuthConfigs {
-	k8sAuthConfigs := KubeAuthConfigs{
+	return KubeAuthConfigs{
 		K8SAuths: []KubeAuthConfig{},
 	}
-	return k8sAuthConfigs
 }
 
 func afterLastSlash(s string) string {
@@ -414,24 +530,21 @@ func afterLastSlash(s string) string {
 }
 
 func lookupAllK8sAuthConfigsFromRunningGateways(listRunningGateways []akeyless.GwClusterIdentity) {
-	var lookupThisGateway bool = true
-	var clusterNameMatches bool = false
-	var clusterUrlIsConfigured bool = false
-	var clusterIsRunning bool = false
-
-	for _, g := range listRunningGateways {
+	for i := range listRunningGateways {
+		g := listRunningGateways[i]
+		clusterNameMatches := false
+		clusterUrlIsConfigured := false
+		clusterIsRunning := false
 
 		if options.GatewayNameFilter != "" {
-			lookupThisGateway = false
-
-			var displayName = string(*g.DisplayName)
-			var clusterName = string(*g.ClusterName)
-			var shortClusterName = afterLastSlash(clusterName)
+			displayName := g.GetDisplayName()
+			clusterName := g.GetClusterName()
+			shortClusterName := afterLastSlash(clusterName)
 			var usableClusterName string
-			DEFAULT_CLUSTER_NAME := "defaultCluster"
+			const defaultClusterName = "defaultCluster"
 			if len(displayName) > 0 {
 				usableClusterName = displayName
-			} else if len(shortClusterName) > 0 && shortClusterName != DEFAULT_CLUSTER_NAME {
+			} else if len(shortClusterName) > 0 && shortClusterName != defaultClusterName {
 				usableClusterName = shortClusterName
 			} else {
 				usableClusterName = clusterName
@@ -445,7 +558,7 @@ func lookupAllK8sAuthConfigsFromRunningGateways(listRunningGateways []akeyless.G
 				if options.Verbose {
 					fmt.Println("Usable Cluster Name is empty so using full cluster name")
 				}
-				usableClusterName = *g.ClusterName
+				usableClusterName = clusterName
 			}
 
 			if strings.HasPrefix(usableClusterName, options.GatewayNameFilter) {
@@ -457,7 +570,6 @@ func lookupAllK8sAuthConfigsFromRunningGateways(listRunningGateways []akeyless.G
 				if options.Verbose {
 					fmt.Println("Gateway Name Filter does NOT match so skipping gateway")
 				}
-				clusterNameMatches = false
 			}
 		} else {
 			// If no gateway name filter is set then process all gateways
@@ -465,51 +577,39 @@ func lookupAllK8sAuthConfigsFromRunningGateways(listRunningGateways []akeyless.G
 		}
 
 		gClusterUrl, gClusterUrlIsSet := g.GetClusterUrlOk()
-
-		if gClusterUrlIsSet {
-			gClusterUrlString := string(*gClusterUrl)
-			if len(gClusterUrlString) > 0 {
-				if options.Verbose {
-					fmt.Println("Gateway cluster URL is set so processing gateway:", aurora.BrightYellow(gClusterUrlString))
-				}
-				clusterUrlIsConfigured = true
-			} else {
-				if options.Verbose {
-					fmt.Println("Gateway cluster URL is NOT set so skipping gateway")
-				}
-				clusterUrlIsConfigured = false
+		if gClusterUrlIsSet && gClusterUrl != nil && len(*gClusterUrl) > 0 {
+			if options.Verbose {
+				fmt.Println("Gateway cluster URL is set so processing gateway:", aurora.BrightYellow(*gClusterUrl))
 			}
+			clusterUrlIsConfigured = true
 		} else {
 			if options.Verbose {
 				fmt.Println("Gateway cluster URL is NOT set so skipping gateway")
 			}
-			clusterUrlIsConfigured = false
 		}
 
 		gStatus, gStatusIsSet := g.GetStatusOk()
-		gStatusString := string(*gStatus)
-
-		if gStatusIsSet && gStatusString != GATEWAY_RUNNING_STATUS {
+		if gStatusIsSet && gStatus != nil && *gStatus == GATEWAY_RUNNING_STATUS {
 			if options.Verbose {
-				fmt.Println("Gateway Status is NOT 'Running':", aurora.BrightYellow(string(*g.Status)), aurora.BrightYellow(*g.ClusterName))
-			}
-
-		} else {
-			if options.Verbose {
-				fmt.Println("Gateway Status is 'Running':", aurora.BrightGreen(string(*g.Status)), aurora.BrightGreen(*g.ClusterName))
+				fmt.Println("Gateway Status is 'Running':", aurora.BrightGreen(*gStatus), aurora.BrightGreen(g.GetClusterName()))
 			}
 			clusterIsRunning = true
+		} else {
+			if options.Verbose {
+				fmt.Println("Gateway Status is NOT 'Running':", aurora.BrightYellow(g.GetStatus()), aurora.BrightYellow(g.GetClusterName()))
+			}
 		}
 
 		// Only lookup the k8s auth configs if the cluster name matches, the cluster url is configured and the cluster is running
-		lookupThisGateway = clusterNameMatches && clusterUrlIsConfigured && clusterIsRunning
+		lookupThisGateway := clusterNameMatches && clusterUrlIsConfigured && clusterIsRunning
 
 		if lookupThisGateway {
 			gwKubeAuthConfigs := lookupK8sAuthConfigs(g)
 			// If there are any k8s auth configs then add them to the list
 			if len(gwKubeAuthConfigs.K8SAuths) > 0 {
+				gwCopy := g
 				gatewayKubeAuthConfigs := GatewayKubeAuthConfigs{
-					GwClusterIdentity: &g,
+					GwClusterIdentity: &gwCopy,
 					KubeAuthConfigs:   gwKubeAuthConfigs,
 				}
 				listAllRunningGatewayKubeConfigs = append(listAllRunningGatewayKubeConfigs, gatewayKubeAuthConfigs)
@@ -518,67 +618,66 @@ func lookupAllK8sAuthConfigsFromRunningGateways(listRunningGateways []akeyless.G
 	}
 }
 
-func lookupTokenReviewerStatus(url string, kubeAuthConfig KubeAuthConfig) (TokenReviewResponse, error) {
-	// Define a custom HTTP client with SSL check disabled.
+func lookupTokenReviewerStatus(endpointURL string, kubeAuthConfig KubeAuthConfig) (TokenReviewResponse, error) {
+	var result TokenReviewResponse
+
+	validatedURL, err := validateHTTPSURL(endpointURL, "TokenReview endpoint URL")
+	if err != nil {
+		return result, err
+	}
+
+	tlsConfig, err := buildK8sTLSConfig(kubeAuthConfig.K8SCaCert)
+	if err != nil {
+		return result, err
+	}
+
 	customClient := &http.Client{
+		Timeout: timeout,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true,
-			},
+			TLSClientConfig: tlsConfig,
 		},
+		CheckRedirect: noRedirect,
 	}
 
-	// Create a new HTTP client with a default timeout and the custom client.
-	client := httpclient.NewClient(
-		httpclient.WithHTTPTimeout(timeout),
-		httpclient.WithHTTPClient(customClient),
-	)
-
-	var tokenReviewerJwt string = kubeAuthConfig.K8STokenReviewerJwt
-
-	// Create an instance of the Spec struct.
-	tokenReviewSpec := Spec{
-		Token: tokenReviewerJwt,
-	}
-	// Create an instance of the Payload struct.
 	payload := TokenReviewPayload{
 		Kind:       "TokenReview",
 		APIVersion: "authentication.k8s.io/v1",
-		Spec:       tokenReviewSpec,
+		Spec: Spec{
+			Token: kubeAuthConfig.K8STokenReviewerJwt,
+		},
 	}
 
-	// Use the json.Marshal function to convert the Payload struct to JSON.
 	payloadJson, err := json.Marshal(payload)
 	if err != nil {
-		fmt.Println(err)
+		return result, fmt.Errorf("failed to marshal TokenReview payload: %w", err)
 	}
 
-	// Convert payloadJson to io.Reader type
-	payloadReader := bytes.NewBuffer(payloadJson)
+	req, err := http.NewRequest(http.MethodPost, validatedURL, bytes.NewBuffer(payloadJson))
+	if err != nil {
+		return result, fmt.Errorf("failed to create TokenReview request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+kubeAuthConfig.K8STokenReviewerJwt)
 
-	// Define the HTTP headers.
-	headers := http.Header{}
-	headers.Set("Content-Type", "application/json")
-	headers.Set("Accept", "application/json")
-	headers.Set("Authorization", "Bearer "+kubeAuthConfig.K8STokenReviewerJwt)
+	response, err := customClient.Do(req)
+	if err != nil {
+		return result, fmt.Errorf("TokenReview request failed: %w", err)
+	}
+	defer response.Body.Close()
 
-	// Make the POST request.
-	response, err2 := client.Post(url, payloadReader, headers)
-	if err2 != nil {
-		fmt.Println(err2)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return result, fmt.Errorf("TokenReview request returned HTTP %d", response.StatusCode)
 	}
 
-	// deserialize the response body into a byte array
-	body, err3 := ioutil.ReadAll(response.Body)
-	if err3 != nil {
-		fmt.Println(err3)
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxTokenReviewResponseBytes))
+	if err != nil {
+		return result, fmt.Errorf("failed to read TokenReview response: %w", err)
 	}
 
-	// deserialize the response body into a TokenReviewResponse struct
-	err4 := json.Unmarshal(body, &tokenReviewResponse)
-	if err4 != nil {
-		fmt.Println(err4)
+	if err := json.Unmarshal(body, &result); err != nil {
+		return result, fmt.Errorf("failed to decode TokenReview response: %w", err)
 	}
 
-	return tokenReviewResponse, nil
+	return result, nil
 }
