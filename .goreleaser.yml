@@ -1,11 +1,13 @@
-# goreleaser.yml
+version: 2
+
 before:
   hooks:
     - go mod download
-    - go generate ./...
 
 builds:
-  - env:
+  - id: k8s-auth-validator
+    binary: k8s-auth-validator
+    env:
       - CGO_ENABLED=0
     goos:
       - linux
@@ -18,12 +20,10 @@ builds:
       - -trimpath
     ldflags:
       - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
-    # ignore:
-    #   - goos: darwin
-    #     goarch: arm64
 
 archives:
-  - id: foo
+  - ids:
+      - k8s-auth-validator
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
@@ -32,10 +32,10 @@ archives:
       {{- else }}{{ .Arch }}{{ end }}
 
 checksum:
-  name_template: 'checksums.txt'
+  name_template: checksums.txt
 
 snapshot:
-  name_template: "{{ .Tag }}-next"
+  version_template: "{{ .Tag }}-next"
 
 changelog:
   sort: asc
@@ -46,10 +46,14 @@ changelog:
 
 brews:
   - name: kav
+    ids:
+      - k8s-auth-validator
     goarm: 6
     description: Kubernetes auth Akeyless Validator
     homepage: https://github.com/akeyless-community/k8s-auth-validator
-    tap:
+    install: |
+      bin.install "k8s-auth-validator" => "kav"
+    repository:
       owner: akeyless-community
       name: homebrew-kav
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
